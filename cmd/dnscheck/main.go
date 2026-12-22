@@ -19,6 +19,8 @@ import (
 type options struct {
 	listFile string
 	probes   int
+	minOK    float64
+	gap      time.Duration
 	workers  int
 	timeout  time.Duration
 	domain   string
@@ -31,9 +33,11 @@ type options struct {
 func parseOptions() *options {
 	o := &options{}
 	flag.StringVar(&o.listFile, "l", "", "file with resolvers to check, one per line (default stdin)")
-	flag.IntVar(&o.probes, "r", 10, "fixed-answer probes each resolver must pass")
+	flag.IntVar(&o.probes, "r", 10, "probes sent to each resolver")
+	flag.Float64Var(&o.minOK, "min-success", 0.8, "share of probes a resolver must answer correctly (0-1)")
+	flag.DurationVar(&o.gap, "gap", 150*time.Millisecond, "pause between probes to the same resolver")
 	flag.IntVar(&o.workers, "w", 40, "concurrent workers")
-	flag.DurationVar(&o.timeout, "timeout", 3*time.Second, "per-query timeout")
+	flag.DurationVar(&o.timeout, "timeout", 2*time.Second, "per-query timeout")
 	flag.StringVar(&o.domain, "domain", "localtest.me", "wildcard domain whose labels resolve to 127.0.0.1")
 	flag.BoolVar(&o.noNX, "no-nxdomain", false, "skip the NXDOMAIN hijack probe")
 	flag.BoolVar(&o.jsonOut, "json", false, "print one JSON result per resolver")
@@ -78,6 +82,8 @@ func main() {
 
 	checker := dnscheck.New()
 	checker.Probes = o.probes
+	checker.MinSuccess = o.minOK
+	checker.Gap = o.gap
 	checker.Timeout = o.timeout
 	checker.Domain = o.domain
 	checker.CheckNX = !o.noNX

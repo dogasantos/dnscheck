@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -12,13 +13,20 @@ import (
 // without touching the network. Probes and retries are small for speed.
 func newTest(fn queryFunc) *Checker {
 	c := New()
-	c.Probes = 3
+	c.Probes = 5
 	c.Retries = 1
+	c.Gap = 0
 	c.query = fn
 	return c
 }
 
-func good() reply { return reply{rcode: dns.RcodeSuccess, addrs: []string{"127.0.0.1"}} }
+func good() reply {
+	return reply{rcode: dns.RcodeSuccess, addrs: []string{"127.0.0.1"}, rtt: 20 * time.Millisecond}
+}
+
+func nx() reply { return reply{rcode: dns.RcodeNameError} }
+
+func isNXProbe(name string) bool { return strings.Contains(name, ".invalid-") }
 
 func TestCleanResolver(t *testing.T) {
 	c := newTest(func(resolver, name string) reply {
@@ -54,12 +62,72 @@ func TestPoisonedResolver(t *testing.T) {
 	}
 }
 
-func TestEmptyAnswerIsPoisoned(t *testing.T) {
+func TestEmptyAnswerIsFiltered(t *testing.T) {
 	c := newTest(func(resolver, name string) reply {
-		return reply{rcode: dns.RcodeSuccess} // no A records
+		return reply{rcode: dns.RcodeSuccess} // no A records: rebinding filter
 	})
-	if r := c.Check("1.2.3.4"); r.Verdict != Poisoned {
-		t.Fatalf("want poisoned on empty answer, got %s", r.Verdict)
+	if r := c.Check("1.2.3.4"); r.OK || r.Verdict != Filtered {
+		t.Fatalf("want filtered on empty answer, got %s", r.Verdict)
+	}
+}
+
+func TestRefusedResolver(t *testing.T) {
+	c := newTest(func(resolver, name string) reply {
+		return reply{rcode: dns.RcodeRefused}
+	})
+	r := c.Check("1.2.3.4")
+	if r.OK || r.Verdict != Refused || r.Detail != "REFUSED" {
+		t.Fatalf("want refused, got %s (%s)", r.Verdict, r.Detail)
+	}
+}
+
+func TestOccasionalMissStillPasses(t *testing.T) {
+	calls := 0
+	c := newTest(func(resolver, name string) reply {
+		if isNXProbe(name) {
+			return nx()
+		}
+		calls++
+		if calls == 3 || calls == 4 { // probe 2 misses both attempts
+			return reply{err: errors.New("i/o timeout")}
+		}
+		return good()
+	})
+	r := c.Check("9.9.9.9")
+	if !r.OK || r.Answered != 4 || r.SuccessRate != 0.8 {
+		t.Fatalf("want clean 4/5, got %s answered=%d rate=%v (%s)", r.Verdict, r.Answered, r.SuccessRate, r.Detail)
+	}
+}
+
+func TestRateLimitedResolverIsUnstable(t *testing.T) {
+	calls := 0
+	c := newTest(func(resolver, name string) reply {
+		calls++
+		if calls > 1 { // answers the first probe, then goes quiet
+			return reply{err: errors.New("i/o timeout")}
+		}
+		return good()
+	})
+	r := c.Check("9.9.9.9")
+	if r.OK || r.Verdict != Unstable || r.Answered != 1 {
+		t.Fatalf("want unstable 1/5, got %s answered=%d", r.Verdict, r.Answered)
+	}
+}
+
+func TestLatencyFromAnsweredProbes(t *testing.T) {
+	n := 0
+	c := newTest(func(resolver, name string) reply {
+		if isNXProbe(name) {
+			return nx()
+		}
+		n++
+		r := good()
+		r.rtt = time.Duration(n*10) * time.Millisecond // 10,20,30,40,50
+		return r
+	})
+	r := c.Check("9.9.9.9")
+	if r.LatencyMS != 30 || r.LatencyMinMS != 10 || r.LatencyMaxMS != 50 || r.LatencyMeanMS != 30 {
+		t.Fatalf("latency median/min/max/mean = %d/%d/%d/%d", r.LatencyMS, r.LatencyMinMS, r.LatencyMaxMS, r.LatencyMeanMS)
 	}
 }
 
