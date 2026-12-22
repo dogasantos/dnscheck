@@ -1,117 +1,138 @@
+// Command dnscheck reads a list of DNS resolvers and prints the ones that
+// answer correctly. By default it prints one clean resolver per line, so it
+// drops into a recon pipeline in place of the raw list.
 package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	dnscheck "github.com/dogasantos/dnscheck/pkg/runner"
 )
 
-type Options struct {
-	TargetListFile string
-	Requests       int
-	Workers        int
-	Verbose        bool
+type options struct {
+	listFile string
+	probes   int
+	workers  int
+	timeout  time.Duration
+	domain   string
+	noNX     bool
+	jsonOut  bool
+	showAll  bool
+	verbose  bool
 }
 
-func parseOptions() *Options {
-	options := &Options{}
-	flag.StringVar(&options.TargetListFile, "l", "", "File containing a list of resolvers to check (or stdin)")
-	flag.IntVar(&options.Requests, "r", 40, "Number of requests to send to each resolver")
-	flag.IntVar(&options.Workers, "w", 40, "Number of concurrent workers")
-	flag.BoolVar(&options.Verbose, "v", false, "Verbose mode")
+func parseOptions() *options {
+	o := &options{}
+	flag.StringVar(&o.listFile, "l", "", "file with resolvers to check, one per line (default stdin)")
+	flag.IntVar(&o.probes, "r", 10, "fixed-answer probes each resolver must pass")
+	flag.IntVar(&o.workers, "w", 40, "concurrent workers")
+	flag.DurationVar(&o.timeout, "timeout", 3*time.Second, "per-query timeout")
+	flag.StringVar(&o.domain, "domain", "localtest.me", "wildcard domain whose labels resolve to 127.0.0.1")
+	flag.BoolVar(&o.noNX, "no-nxdomain", false, "skip the NXDOMAIN hijack probe")
+	flag.BoolVar(&o.jsonOut, "json", false, "print one JSON result per resolver")
+	flag.BoolVar(&o.showAll, "all", false, "print all results, including failures")
+	flag.BoolVar(&o.verbose, "v", false, "log progress to stderr")
 	flag.Parse()
-	return options
+	return o
+}
+
+func readTargets(path string) ([]string, error) {
+	in := os.Stdin
+	if path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		in = f
+	}
+	seen := map[string]bool{}
+	var targets []string
+	scanner := bufio.NewScanner(in)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		targets = append(targets, line)
+	}
+	return targets, scanner.Err()
 }
 
 func main() {
-	options := parseOptions()
+	o := parseOptions()
 
-	var targets []string
-	var err error
-
-	// Read from file or stdin
-	if options.TargetListFile != "" {
-		targets, err = readLines(options.TargetListFile)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error reading target file: %v\n", err)
-			return
-		}
-	} else {
-		scanner := bufio.NewScanner(os.Stdin)
-		for scanner.Scan() {
-			targets = append(targets, scanner.Text())
-		}
-		if err := scanner.Err(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error reading from stdin: %v\n", err)
-			return
-		}
+	targets, err := readTargets(o.listFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading targets: %v\n", err)
+		os.Exit(1)
 	}
 
-	// Filter out empty lines
-	var filteredTargets []string
-	for _, target := range targets {
-		target = strings.TrimSpace(target)
-		if len(target) > 0 {
-			filteredTargets = append(filteredTargets, target)
-		}
-	}
-	targets = filteredTargets
+	checker := dnscheck.New()
+	checker.Probes = o.probes
+	checker.Timeout = o.timeout
+	checker.Domain = o.domain
+	checker.CheckNX = !o.noNX
 
-	if options.Verbose {
-		fmt.Fprintf(os.Stderr, "[+] dnscheck\n")
-		fmt.Fprintf(os.Stderr, "  + Requests per resolver: %d\n", options.Requests)
-		fmt.Fprintf(os.Stderr, "  + Concurrent workers: %d\n", options.Workers)
-		fmt.Fprintf(os.Stderr, "  + Targets loaded: %d\n", len(targets))
-		fmt.Fprintf(os.Stderr, "  + Starting routines\n")
+	if o.verbose {
+		fmt.Fprintf(os.Stderr, "[+] dnscheck: %d resolvers, %d workers, %d probes each\n",
+			len(targets), o.workers, o.probes)
 	}
 
-	// Channel to feed targets to workers
-	targetsChan := make(chan string, len(targets))
-	for _, target := range targets {
-		targetsChan <- target
-	}
-	close(targetsChan)
+	targetsChan := make(chan string)
+	results := make(chan dnscheck.Result)
 
-	// Use a WaitGroup to wait for all workers to finish
-	var wg sync.WaitGroup
-
-	// Start workers
-	for i := 0; i < options.Workers; i++ {
-		wg.Add(1)
+	var workers sync.WaitGroup
+	for i := 0; i < o.workers; i++ {
+		workers.Add(1)
 		go func() {
-			defer wg.Done()
+			defer workers.Done()
 			for target := range targetsChan {
-				dnscheck.Start(target, options.Requests, options.Verbose)
+				results <- checker.Check(target)
 			}
 		}()
 	}
 
-	// Wait for all workers to complete
-	wg.Wait()
+	go func() {
+		for _, t := range targets {
+			targetsChan <- t
+		}
+		close(targetsChan)
+		workers.Wait()
+		close(results)
+	}()
 
-	if options.Verbose {
-		fmt.Fprintf(os.Stderr, "  + Completed checking all targets\n")
-	}
-}
+	out := bufio.NewWriter(os.Stdout)
+	defer out.Flush()
+	encoder := json.NewEncoder(out)
 
-// readLines reads a whole file into memory
-// and returns a slice of its lines.
-func readLines(path string) ([]string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
+	var clean, total int
+	for r := range results {
+		total++
+		if r.OK {
+			clean++
+		}
+		if o.verbose && !r.OK {
+			fmt.Fprintf(os.Stderr, "[!] %s: %s (%s)\n", r.Resolver, r.Verdict, r.Detail)
+		}
+		if o.jsonOut {
+			if r.OK || o.showAll {
+				_ = encoder.Encode(r)
+			}
+		} else if r.OK || o.showAll {
+			fmt.Fprintln(out, r.Resolver)
+		}
 	}
-	defer file.Close()
 
-	var lines []string
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
+	if o.verbose {
+		fmt.Fprintf(os.Stderr, "[+] done: %d/%d resolvers clean\n", clean, total)
 	}
-	return lines, scanner.Err()
 }
